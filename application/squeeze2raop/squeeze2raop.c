@@ -33,6 +33,7 @@
 #include "cross_net.h"
 #include "cross_thread.h"
 #include "squeeze2raop.h"
+#include "disconnect_policy.h"
 #include "config_raop.h"
 #include "metadata.h"
 
@@ -41,6 +42,7 @@
 #include "http_fetcher.h"
 
 #define DISCOVERY_TIME 20
+#define MDNS_REFRESH_INTERVAL 30
 
 #define MODEL_NAME_STRING	"RaopBridge"
 
@@ -477,9 +479,17 @@ static void *PlayerThread(void *args) {
 		if (!req) {
 			LOG_DEBUG("[%p]: tick %u", Device, now);
 
-			if (Device->DiscWait && (Device->LastFlush + (Device->Config.IdleTimeout * 1000) - now > 1000) ) {
+			if (Device->DiscWait && raop_disconnect_due(Device->LastFlush, now,
+					(uint32_t) Device->Config.IdleTimeout * 1000)) {
 				LOG_INFO("[%p]: Disconnecting %u", Device, now);
 				raopcl_disconnect(Device->Raop);
+				/*
+				 * A full RTSP teardown must not carry the paused packet-replay
+				 * state into the next session.  Some receivers accept that replay,
+				 * while others remain silent after reconnect.  Stop clears the
+				 * stale pause timestamp and makes the next session start fresh.
+				 */
+				raopcl_stop(Device->Raop);
 				Device->DiscWait = false;
 			}
 
@@ -761,9 +771,11 @@ static void *mDNSsearchThread(void *args) {
 
 /*----------------------------------------------------------------------------*/
 static void *MainThread(void *args) {
+	uint32_t nextMdnsRefresh = gettime_ms() + 5000;
+
 	while (glMainRunning) {
 		pthread_mutex_lock(&glMainMutex);
-		pthread_cond_reltimedwait(&glMainCond, &glMainMutex, 30*1000);
+		pthread_cond_reltimedwait(&glMainCond, &glMainMutex, 5*1000);
 		pthread_mutex_unlock(&glMainMutex);
 
 		if (!glMainRunning) break;
@@ -788,6 +800,20 @@ static void *MainThread(void *args) {
 					LOG_ERROR("re-open error while truncating log", NULL);
 				}
 			}
+		}
+
+		/*
+		 * A receiver may miss the initial browse response while the bridge is
+		 * restarting.  Refresh the mDNS cache periodically so a saved receiver
+		 * can reappear without requiring a hardware power-cycle.  RESET only
+		 * refreshes the mDNS cache; the bridge's existing renderer objects stay
+		 * intact until normal expiry handling says otherwise.
+		 */
+		uint32_t now = gettime_ms();
+		if ((int32_t)(now - nextMdnsRefresh) >= 0) {
+			LOG_DEBUG("Refreshing mDNS renderer discovery", NULL);
+			mdnssd_control(glmDNSsearchHandle, MDNS_RESET);
+			nextMdnsRefresh = now + MDNS_REFRESH_INTERVAL * 1000;
 		}
 
 		// check for expired devices and update accordingly
